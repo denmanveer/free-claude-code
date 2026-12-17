@@ -23,6 +23,7 @@ from free_claude_code.core.anthropic import (
     TokenCountRequest,
 )
 from free_claude_code.core.anthropic.passthrough import NativeMessagesRequest
+from free_claude_code.core.chat_completions.request import ChatRequest
 from free_claude_code.core.gateway_model_ids import (
     DESKTOP_MODEL_PREFIX,
     DESKTOP_NO_THINKING_PREFIX,
@@ -34,6 +35,7 @@ from free_claude_code.core.reasoning import ReasoningPolicy
 from free_claude_code.core.trace import trace_event
 
 from .reasoning import (
+    resolve_chat_reasoning_policy,
     resolve_gemini_reasoning_policy,
     resolve_reasoning_policy,
     resolve_responses_reasoning_policy,
@@ -103,6 +105,13 @@ class RoutedResponsesRequest:
 @dataclass(frozen=True, slots=True)
 class RoutedGeminiRequest:
     request: GeminiRequest
+    resolved: ResolvedModelRoute
+    reasoning: ReasoningPolicy
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedChatRequest:
+    request: ChatRequest
     resolved: ResolvedModelRoute
     reasoning: ReasoningPolicy
 
@@ -263,7 +272,7 @@ class ModelRouter:
 
         route = self._matched_route(claude_model_name)
         if route is not None:
-            model = getattr(self._settings, route[1])
+            model: object = getattr(self._settings, route[1])
             if isinstance(model, str):
                 return model
         return self._settings.model
@@ -275,7 +284,7 @@ class ModelRouter:
 
         route = self._matched_route(claude_model_name)
         if route is not None:
-            preference = getattr(self._settings, route[2])
+            preference: ReasoningPreference = getattr(self._settings, route[2])
             if preference is not ReasoningPreference.INHERIT:
                 return preference
         return self._settings.reasoning_policy
@@ -329,25 +338,6 @@ class ModelRouter:
             ),
         )
 
-    def resolve_messages_request_with_policy(
-        self,
-        request: MessagesRequest,
-        *,
-        reasoning: ReasoningPolicy,
-    ) -> RoutedMessagesRequest:
-        """Route an application-owned Messages request with resolved intent."""
-
-        resolved = self.resolve(request.model)
-        routed = request.model_copy(
-            update={"model": resolved.primary.provider_model},
-            deep=True,
-        )
-        return RoutedMessagesRequest(
-            request=routed,
-            resolved=resolved,
-            reasoning=reasoning,
-        )
-
     def resolve_token_count_request(
         self,
         request: TokenCountRequest | NativeTokenCountRequest,
@@ -387,6 +377,18 @@ class ModelRouter:
             ),
             resolved=resolved,
             reasoning=resolve_gemini_reasoning_policy(
+                request, resolved.reasoning_preference
+            ),
+        )
+
+    def resolve_chat_request(self, request: ChatRequest) -> RoutedChatRequest:
+        resolved = self.resolve(request.model)
+        return RoutedChatRequest(
+            request=request.model_copy(
+                update={"model": resolved.primary.provider_model}, deep=True
+            ),
+            resolved=resolved,
+            reasoning=resolve_chat_reasoning_policy(
                 request, resolved.reasoning_preference
             ),
         )

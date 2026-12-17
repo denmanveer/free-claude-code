@@ -1,6 +1,7 @@
 """Contracts for pure Settings and canonical source composition."""
 
 import json
+from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from free_claude_code.config.loader import (
     clear_settings_cache,
     compose_settings_snapshot,
     get_settings,
+    settings_from_env,
 )
 from free_claude_code.config.model_refs import (
     ModelFallback,
@@ -34,13 +36,13 @@ from free_claude_code.config.paths import (
     server_log_path,
 )
 from free_claude_code.config.reasoning import ReasoningPreference
-from free_claude_code.config.settings import Settings
+from free_claude_code.config.settings import Settings, env_setting
 
 _SUPER_REF = "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
 _ULTRA_REF = "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
 
 
-def test_default_claude_aliases_use_hosted_ultra():
+def test_default_claude_aliases_use_hosted_ultra() -> None:
     settings = compose_settings_snapshot({}, {}).settings
     router = ModelRouter(settings)
     for tier in ("fable", "opus", "sonnet", "haiku"):
@@ -54,7 +56,9 @@ def test_default_claude_aliases_use_hosted_ultra():
 @pytest.mark.parametrize(
     "key", ["MODEL", "MODEL_FABLE", "MODEL_OPUS", "MODEL_SONNET", "MODEL_HAIKU"]
 )
-def test_super_migration_preserves_explicit_selection_and_source(source, key):
+def test_super_migration_preserves_explicit_selection_and_source(
+    source: ConfigSource, key: str
+) -> None:
     values = {
         key: f" {_SUPER_REF} ",
         "REASONING_POLICY": "high",
@@ -69,7 +73,7 @@ def test_super_migration_preserves_explicit_selection_and_source(source, key):
     before = managed.copy(), process.copy()
     snapshot = compose_settings_snapshot(managed, process)
     assert getattr(snapshot.settings, key.lower()) == _ULTRA_REF
-    assert snapshot.sources[key.lower()] is source
+    assert snapshot.sources[key] is source
     assert snapshot.settings.reasoning_policy is ReasoningPreference.HIGH
     assert snapshot.settings.reasoning_opus is ReasoningPreference.OFF
     if key != "MODEL":
@@ -80,8 +84,8 @@ def test_super_migration_preserves_explicit_selection_and_source(source, key):
 @pytest.mark.parametrize("source", [ConfigSource.MANAGED, ConfigSource.PROCESS])
 @pytest.mark.parametrize("super_first", [True, False])
 def test_super_fallback_migration_preserves_order_reasoning_and_distinct_keys(
-    source, super_first
-):
+    source: ConfigSource, super_first: bool
+) -> None:
     first, second = (
         (_SUPER_REF, _ULTRA_REF) if super_first else (_ULTRA_REF, _SUPER_REF)
     )
@@ -108,7 +112,7 @@ def test_super_fallback_migration_preserves_order_reasoning_and_distinct_keys(
         ),
         ModelFallback(model="groq/backup", reasoning=ReasoningPreference.MEDIUM),
     )
-    assert snapshot.sources["model_fallbacks"] is source
+    assert snapshot.sources["MODEL_FALLBACKS"] is source
     route = ModelRouter(snapshot.settings).resolve("claude-opus-test")
     assert [
         (entry.target.provider_model_ref, entry.target.api_key_number)
@@ -127,7 +131,9 @@ def test_super_fallback_migration_preserves_order_reasoning_and_distinct_keys(
         [_SUPER_REF, "groq/backup", "groq/backup"],
     ],
 )
-def test_super_migration_does_not_hide_preexisting_fallback_duplicates(refs):
+def test_super_migration_does_not_hide_preexisting_fallback_duplicates(
+    refs: list[str],
+) -> None:
     with pytest.raises(ValidationError, match="duplicate model/key pairs"):
         compose_settings_snapshot({"MODEL_FALLBACKS": json.dumps(refs)}, {})
 
@@ -141,14 +147,14 @@ def test_super_migration_does_not_hide_preexisting_fallback_duplicates(refs):
         '[{"model":"groq/a","reasoning":"invalid"}]',
     ],
 )
-def test_super_migration_keeps_invalid_settings_invalid(fallbacks):
+def test_super_migration_keeps_invalid_settings_invalid(fallbacks: str) -> None:
     with pytest.raises(ValidationError):
         compose_settings_snapshot(
             {"MODEL": _SUPER_REF, "MODEL_FALLBACKS": fallbacks}, {}
         )
 
 
-def test_model_repairs_leave_unaffected_fallback_text_unchanged():
+def test_model_repairs_leave_unaffected_fallback_text_unchanged() -> None:
     values = {
         "MODEL_FALLBACKS": '[{"model":"groq/backup","reasoning":"inherit","api_key_number":1}]',
         "UNKNOWN": "keep",
@@ -167,7 +173,7 @@ def test_model_repairs_leave_unaffected_fallback_text_unchanged():
         _SUPER_REF + "-successor",
     ],
 )
-def test_super_migration_leaves_other_endpoints_unchanged(model):
+def test_super_migration_leaves_other_endpoints_unchanged(model: str) -> None:
     values = {
         "MODEL": model,
         "MODEL_OPUS": model,
@@ -182,11 +188,11 @@ def test_super_migration_leaves_other_endpoints_unchanged(model):
     )
 
 
-def test_builtin_effort_is_from_client_with_inherited_tier_efforts():
+def test_builtin_effort_is_from_client_with_inherited_tier_efforts() -> None:
     snapshot = compose_settings_snapshot({}, {})
     settings = snapshot.settings
     assert settings.reasoning_policy is ReasoningPreference.CLIENT
-    assert snapshot.sources["reasoning_policy"] is ConfigSource.DEFAULT
+    assert snapshot.sources["REASONING_POLICY"] is ConfigSource.DEFAULT
     router = ModelRouter(settings)
     for tier in ("fable", "opus", "sonnet", "haiku"):
         assert getattr(settings, f"model_{tier}") is None
@@ -198,19 +204,21 @@ def test_builtin_effort_is_from_client_with_inherited_tier_efforts():
 
 @pytest.mark.parametrize("source", [ConfigSource.MANAGED, ConfigSource.PROCESS])
 @pytest.mark.parametrize("effort", ["client", "off", "medium", "high"])
-def test_explicit_default_effort_is_retained(source, effort):
+def test_explicit_default_effort_is_retained(source: ConfigSource, effort: str) -> None:
     values = {"REASONING_POLICY": effort}
     snapshot = compose_settings_snapshot(
         values if source is ConfigSource.MANAGED else {},
         values if source is ConfigSource.PROCESS else {},
     )
     assert snapshot.settings.reasoning_policy is ReasoningPreference(effort)
-    assert snapshot.sources["reasoning_policy"] is source
+    assert snapshot.sources["REASONING_POLICY"] is source
 
 
 @pytest.mark.parametrize("source", [ConfigSource.MANAGED, ConfigSource.PROCESS])
 @pytest.mark.parametrize("tier", ["FABLE", "OPUS", "SONNET", "HAIKU"])
-def test_retirement_normalizes_sources_without_resurrecting_overrides(source, tier):
+def test_retirement_normalizes_sources_without_resurrecting_overrides(
+    source: ConfigSource, tier: str
+) -> None:
     retired = {
         "MODEL": "github_models/openai/old",
         f"MODEL_{tier}": "github_models/vendor/opus",
@@ -236,15 +244,15 @@ def test_retirement_normalizes_sources_without_resurrecting_overrides(source, ti
     expected = (
         ConfigSource.PROCESS if source is ConfigSource.PROCESS else ConfigSource.DEFAULT
     )
-    assert snapshot.sources["model"] is expected
-    assert snapshot.sources[f"model_{tier.lower()}"] is expected
-    assert snapshot.sources["model_fallbacks"] is expected
+    assert snapshot.sources["MODEL"] is expected
+    assert snapshot.sources[f"MODEL_{tier}"] is expected
+    assert snapshot.sources["MODEL_FALLBACKS"] is expected
     assert retired["MODEL"] == "github_models/openai/old"
 
 
 def test_retirement_preserves_effective_default_order_and_process_environment(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("MODEL", raising=False)
     monkeypatch.setenv("MODEL_OPUS", "github_models/opus")
     snapshot = compose_settings_snapshot(
@@ -257,7 +265,7 @@ def test_retirement_preserves_effective_default_order_and_process_environment(
     )
     assert snapshot.settings.model == "groq/default"
     assert snapshot.settings.model_opus is None
-    assert snapshot.sources["model_opus"] is ConfigSource.PROCESS
+    assert snapshot.sources["MODEL_OPUS"] is ConfigSource.PROCESS
     assert snapshot.settings.model_fallbacks == (
         ModelFallback(model="groq/first"),
         ModelFallback(model="deepseek/last"),
@@ -278,14 +286,31 @@ def test_retirement_preserves_effective_default_order_and_process_environment(
         {"MODEL_FALLBACKS": "github_models/old,github_models/"},
     ],
 )
-def test_retirement_does_not_hide_invalid_configuration(values):
+def test_retirement_does_not_hide_invalid_configuration(
+    values: Mapping[str, str],
+) -> None:
     with pytest.raises(ValidationError):
         compose_settings_snapshot(values, {})
 
 
-def test_direct_settings_still_reject_retired_provider():
+def test_direct_settings_still_reject_retired_provider() -> None:
     with pytest.raises(ValidationError):
         Settings(MODEL="github_models/openai/old")
+
+
+@pytest.mark.parametrize("value", ["0.01", "0", "invalid"])
+@pytest.mark.parametrize("source", ["managed", "process"])
+def test_retired_progress_timeout_is_ignored(value: str, source: str) -> None:
+    managed = {"HTTP_READ_TIMEOUT": "120"}
+    process = {"HTTP_CONNECT_TIMEOUT": "30"}
+    (managed if source == "managed" else process)["PROVIDER_PROGRESS_TIMEOUT"] = value
+    snapshot = compose_settings_snapshot(managed, process)
+
+    assert "provider_progress_timeout" not in snapshot.settings.model_dump()
+    assert snapshot.settings.http_read_timeout == 120
+    assert snapshot.settings.http_connect_timeout == 30
+    assert snapshot.sources["HTTP_READ_TIMEOUT"] is ConfigSource.MANAGED
+    assert snapshot.sources["HTTP_CONNECT_TIMEOUT"] is ConfigSource.PROCESS
 
 
 def test_settings_defaults_are_valid_and_nonempty() -> None:
@@ -294,7 +319,7 @@ def test_settings_defaults_are_valid_and_nonempty() -> None:
     assert settings.provider_rate_limit == 1
     assert settings.provider_rate_window == 2
     assert settings.provider_max_concurrency == 2
-    assert settings.provider_progress_timeout == 600.0
+    assert settings.provider_max_attempts == 5
     assert settings.http_read_timeout == 120.0
     assert settings.http_write_timeout == 30.0
     assert settings.http_connect_timeout == 30.0
@@ -304,8 +329,9 @@ def test_settings_defaults_are_valid_and_nonempty() -> None:
     assert settings.enable_web_server_tools is True
     assert settings.proxy_auth_enabled is False
     assert settings.proxy_auth_token == "freecc"
+    fields: list[tuple[str, object]] = list(settings)
     assert [
-        name for name, value in settings if isinstance(value, str) and not value
+        name for name, value in fields if isinstance(value, str) and not value
     ] == []
     assert [
         name
@@ -315,7 +341,11 @@ def test_settings_defaults_are_valid_and_nonempty() -> None:
 
 
 def test_every_external_setting_has_one_explicit_alias() -> None:
-    aliases = [field.validation_alias for field in Settings.model_fields.values()]
+    aliases = [
+        field.validation_alias
+        for name, field in Settings.model_fields.items()
+        if name != "providers"
+    ]
     assert all(isinstance(alias, str) for alias in aliases)
     assert len(aliases) == len(set(aliases))
 
@@ -333,58 +363,26 @@ def test_direct_settings_construction_performs_no_environment_io(
 
 
 @pytest.mark.parametrize(
-    ("key", "attribute", "value", "expected"),
+    ("key", "value", "expected"),
     [
-        ("MODEL", "model", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
-        ("PROVIDER_RATE_LIMIT", "provider_rate_limit", "20", 20),
-        (
-            "PROVIDER_PROGRESS_TIMEOUT",
-            "provider_progress_timeout",
-            "900",
-            900.0,
-        ),
-        ("HTTP_READ_TIMEOUT", "http_read_timeout", "600", 600.0),
-        ("FCC_OPEN_BROWSER", "open_admin_browser", "false", False),
-        ("REASONING_POLICY", "reasoning_policy", "off", ReasoningPreference.OFF),
-        ("GROQ_API_KEY", "groq_api_keys", " secret ", (SecretStr("secret"),)),
-        ("OPENROUTER_PROXY", "open_router_proxy", " http://proxy ", "http://proxy"),
+        ("MODEL", "deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+        ("PROVIDER_RATE_LIMIT", "20", 20),
+        ("HTTP_READ_TIMEOUT", "600", 600.0),
+        ("FCC_OPEN_BROWSER", "false", False),
+        ("REASONING_POLICY", "off", ReasoningPreference.OFF),
+        ("GROQ_API_KEY", " secret ", (SecretStr("secret"),)),
+        ("OPENROUTER_PROXY", " http://proxy ", "http://proxy"),
     ],
 )
 def test_process_values_are_parsed_at_the_loader_boundary(
     key: str,
-    attribute: str,
     value: str,
     expected: object,
 ) -> None:
     snapshot = compose_settings_snapshot({}, {key: value})
 
-    assert getattr(snapshot.settings, attribute) == expected
-    assert snapshot.sources[attribute] is ConfigSource.PROCESS
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        0.0,
-        -1.0,
-        float("inf"),
-        float("-inf"),
-        float("nan"),
-        float(1 << 64),
-    ],
-)
-def test_provider_progress_timeout_must_be_representable(value: float) -> None:
-    with pytest.raises(ValidationError):
-        Settings(provider_progress_timeout=value)
-
-
-@pytest.mark.parametrize(
-    "value",
-    ["0", "-1", "inf", "-inf", "nan", str(1 << 64)],
-)
-def test_loader_rejects_invalid_provider_progress_timeout(value: str) -> None:
-    with pytest.raises(ValidationError):
-        compose_settings_snapshot({}, {"PROVIDER_PROGRESS_TIMEOUT": value})
+    assert env_setting(snapshot.settings, key) == expected
+    assert snapshot.sources[key] is ConfigSource.PROCESS
 
 
 @pytest.mark.parametrize(
@@ -399,13 +397,8 @@ def test_loader_rejects_invalid_provider_progress_timeout(value: str) -> None:
 )
 def test_optional_blank_process_values_normalize_to_none(key: str) -> None:
     snapshot = compose_settings_snapshot({}, {key: "  "})
-    attribute = next(
-        name
-        for name, field in Settings.model_fields.items()
-        if field.validation_alias == key
-    )
 
-    assert getattr(snapshot.settings, attribute) == (
+    assert env_setting(snapshot.settings, key) == (
         () if key == "GROQ_API_KEY" else None
     )
 
@@ -422,7 +415,7 @@ def test_process_auth_token_cannot_override_retained_default(
     snapshot = compose_settings_snapshot({}, {"ANTHROPIC_AUTH_TOKEN": process_token})
 
     assert snapshot.settings.proxy_auth_token == "freecc"
-    assert snapshot.sources["proxy_auth_token"] is ConfigSource.DEFAULT
+    assert snapshot.sources["ANTHROPIC_AUTH_TOKEN"] is ConfigSource.DEFAULT
 
 
 @pytest.mark.parametrize("enabled", ["true", "false"])
@@ -448,9 +441,9 @@ def test_process_precedence_and_managed_token_exception() -> None:
     )
 
     assert snapshot.settings.model == "groq/process"
-    assert snapshot.sources["model"] is ConfigSource.PROCESS
+    assert snapshot.sources["MODEL"] is ConfigSource.PROCESS
     assert snapshot.settings.proxy_auth_token == "managed-token"
-    assert snapshot.sources["proxy_auth_token"] is ConfigSource.MANAGED
+    assert snapshot.sources["ANTHROPIC_AUTH_TOKEN"] is ConfigSource.MANAGED
 
 
 def test_get_settings_is_cached_and_creates_managed_schema() -> None:
@@ -614,7 +607,7 @@ def test_repair_propagates_config_lock_timeout(
 
 
 def test_optional_strings_share_one_normalization_rule() -> None:
-    settings = Settings.model_validate(
+    settings = settings_from_env(
         {
             "GROQ_API_KEY": "  key  ",
             "OPENROUTER_PROXY": " ",
@@ -623,8 +616,8 @@ def test_optional_strings_share_one_normalization_rule() -> None:
         }
     )
 
-    assert settings.groq_api_keys == (SecretStr("key"),)
-    assert settings.open_router_proxy is None
+    assert settings.providers["groq"].api_keys == (SecretStr("key"),)
+    assert settings.providers["open_router"].proxy is None
     assert settings.model_opus is None
     assert settings.allowed_dir is None
 
@@ -734,7 +727,9 @@ def test_model_ref_parsing(model_ref: str, provider: str, model: str) -> None:
     assert parse_model_name(model_ref) == model
 
 
-def test_paths_are_owned_by_fcc_home(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_paths_are_owned_by_fcc_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
@@ -756,19 +751,39 @@ def test_settings_reject_normal_mutation(operation: str) -> None:
     assert settings.model == original
 
 
-def test_settings_validated_replacement_preserves_original() -> None:
-    original = Settings()
-    replacement = Settings.model_validate(
-        original.model_dump() | {"model": "nvidia_nim/changed"}
-    )
+@pytest.mark.parametrize(
+    "dependent_settings",
+    [
+        {},
+        {"MODEL_FALLBACKS": '[{"model":"groq/backup","api_key_number":2}]'},
+        {"WHISPER_DEVICE": "nvidia_nim"},
+    ],
+)
+def test_settings_validated_replacement_preserves_original(
+    dependent_settings: dict[str, str],
+) -> None:
+    original = compose_settings_snapshot(
+        {
+            "GROQ_API_KEY": '["first","second"]',
+            "NVIDIA_NIM_API_KEY": "voice-key",
+            "LM_STUDIO_BASE_URL": "http://studio.test/v1",
+            "VERTEX_LOCATION": "us-central1",
+            **dependent_settings,
+        },
+        {"GROQ_PROXY": "http://proxy.test:8080"},
+    ).settings
+    replacement = Settings.model_validate(original.model_dump() | {"port": 8281})
 
-    assert replacement.model == "nvidia_nim/changed"
-    assert original.model == DEFAULT_MODEL
+    assert original.port == 8082
+    assert replacement.port == 8281
+    assert replacement.providers == original.providers
+    assert replacement.model_fallbacks == original.model_fallbacks
     with pytest.raises(ValidationError):
         Settings.model_validate(original.model_dump() | {"model": "unknown/model"})
 
 
 def test_settings_defaults_do_not_contain_empty_enum_strings() -> None:
-    for _name, value in Settings():
+    fields: list[tuple[str, object]] = list(Settings())
+    for _name, value in fields:
         if isinstance(value, Enum):
             assert value.value

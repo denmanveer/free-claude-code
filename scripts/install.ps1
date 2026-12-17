@@ -3,6 +3,7 @@ param(
     [string] $TorchBackend = "",
     [switch] $RtkHeadroom,
     [switch] $DryRun,
+    [switch] $Update,
     [switch] $Help,
     [Parameter(ValueFromRemainingArguments = $true)]
     [object[]] $RemainingArgs = @()
@@ -11,6 +12,21 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+
+# Windows PowerShell started from a PowerShell 7 terminal (as fcc-update.cmd is) inherits
+# pwsh's module paths, then fails to autoload its own built-in modules here and in every
+# vendor installer we start. Drop the pwsh paths, as pwsh does when it starts powershell.exe.
+if ($PSVersionTable.PSEdition -ne "Core" -and $env:PSModulePath) {
+    $env:PSModulePath = @($env:PSModulePath -split ";" | Where-Object {
+        $parent = if ($_) { [IO.Path]::GetDirectoryName($_.TrimEnd("\")) }
+        -not (
+            $parent -and [IO.Path]::GetFileName($_.TrimEnd("\")) -eq "Modules" -and (
+                [IO.Path]::GetFileName($parent) -eq "PowerShell" -or
+                [IO.File]::Exists((Join-Path $parent "pwsh.exe"))
+            )
+        )
+    }) -join ";"
+}
 
 # Filled from the selected release before installation; placeholders are for dry-run.
 $PythonRequest = "<release-python>"
@@ -26,7 +42,7 @@ $DshPackage = "@deepseek-ai/dsh@latest"
 $GrokInstallUrl = "https://x.ai/cli/install.ps1"
 $MuseInstallUrl = "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install-muse.ps1"
 $AgyInstallUrl = "https://antigravity.google/cli/install.ps1"
-$AgyMinimumVersion = "1.4.7"
+$AgyMinimumVersion = "1.5.9"
 $RtkVersion = "0.44.2"
 $HeadroomPackage = "headroom-ai[mcp]==0.40.0"
 $RtkReleaseBaseUrl = "https://github.com/rtk-ai/rtk/releases/download/v$RtkVersion"
@@ -91,6 +107,7 @@ Options:
   -VoiceLocal            Install local Whisper voice transcription support.
   -TorchBackend VALUE    Use a uv PyTorch backend, such as cu130. Requires local voice.
   -RtkHeadroom           Install and configure RTK + Headroom token optimization.
+  -Update                Skip when FCC is already this release or newer.
   -DryRun                Print commands without running them.
   -Help                  Show this help text.
 "@
@@ -557,69 +574,52 @@ function Invoke-DownloadedPowerShellInstaller {
         [string] $Url,
         [string] $Name,
         [switch] $NonInteractive,
+        [switch] $ReportsFailureInLastExitCode,
+        [switch] $BypassExecutionPolicy,
         [string[]] $ScriptArguments = @()
     )
 
+    # Run the script from memory, as each vendor's `irm | iex` does: no temporary
+    # file and no execution-policy bypass unless the vendor script refuses to run
+    # under a Restricted policy. The child keeps a vendor `exit` from ending ours.
+    # Stop before running anything if the download failed, was empty or isn't PowerShell.
+    $command = "try { `$fccInstallerText = irm $(Format-Argument $Url) -ErrorAction Stop; " +
+        "if ([string]::IsNullOrWhiteSpace(`$fccInstallerText)) { throw 'The downloaded $Name installer was empty.' }; " +
+        "`$fccInstaller = [scriptblock]::Create(`$fccInstallerText) } " +
+        "catch { [Console]::Error.WriteLine(`$_); exit 1 }; & `$fccInstaller"
+    if ($ScriptArguments.Count -gt 0) {
+        $command += " " + (($ScriptArguments | ForEach-Object { Format-Argument $_ }) -join " ")
+    }
+    if ($ReportsFailureInLastExitCode) {
+        # Run as text, the script sets $LASTEXITCODE on failure instead of exiting.
+        $command += "; exit `$LASTEXITCODE"
+    }
+
     if ($DryRun) {
-        Write-Host "+ irm $Url -OutFile <temporary-script>"
         $prefix = if ($NonInteractive) { "CODEX_NON_INTERACTIVE=1 " } else { "" }
-        $suffix = if ($ScriptArguments.Count -gt 0) {
-            " " + (($ScriptArguments | ForEach-Object { Format-Argument $_ }) -join " ")
-        }
-        else {
-            ""
-        }
-        Write-Host "+ ${prefix}powershell -NoProfile -ExecutionPolicy Bypass -File <temporary-script>$suffix"
+        $policyText = if ($BypassExecutionPolicy) { "-ExecutionPolicy Bypass " } else { "" }
+        Write-Host "+ ${prefix}powershell -NoProfile ${policyText}-Command $(Format-Argument $command)"
         return
     }
 
-    $temporaryScript = Join-Path ([IO.Path]::GetTempPath()) ("fcc-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
+    $powerShellPath = Get-PowerShellExecutable
+
+    $hadNonInteractive = Test-Path Env:CODEX_NON_INTERACTIVE
+    $previousNonInteractive = $env:CODEX_NON_INTERACTIVE
     try {
-        Write-Host "+ irm $Url -OutFile $(Format-Argument $temporaryScript)"
-        Invoke-RestMethod -Uri $Url -OutFile $temporaryScript -ErrorAction Stop
-        if ((-not (Test-Path -LiteralPath $temporaryScript)) -or ((Get-Item -LiteralPath $temporaryScript).Length -eq 0)) {
-            throw "The downloaded $Name installer was empty."
+        if ($NonInteractive) {
+            $env:CODEX_NON_INTERACTIVE = "1"
         }
-
-        $tokens = $null
-        $parseErrors = $null
-        [System.Management.Automation.Language.Parser]::ParseFile(
-            $temporaryScript,
-            [ref] $tokens,
-            [ref] $parseErrors
-        ) | Out-Null
-        if ($parseErrors.Count -gt 0) {
-            throw "The downloaded $Name installer from '$Url' is not valid PowerShell. A network proxy or filter may have replaced it with an HTML response."
-        }
-
-        $powerShellPath = Get-PowerShellExecutable
-
-        $hadNonInteractive = Test-Path Env:CODEX_NON_INTERACTIVE
-        $previousNonInteractive = $env:CODEX_NON_INTERACTIVE
-        try {
-            if ($NonInteractive) {
-                $env:CODEX_NON_INTERACTIVE = "1"
-            }
-            $installerArguments = @(
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                $temporaryScript
-            ) + $ScriptArguments
-            Invoke-NativeCommand -FilePath $powerShellPath -Arguments $installerArguments
-        }
-        finally {
-            if ($hadNonInteractive) {
-                $env:CODEX_NON_INTERACTIVE = $previousNonInteractive
-            }
-            else {
-                Remove-Item Env:CODEX_NON_INTERACTIVE -ErrorAction SilentlyContinue
-            }
-        }
+        $policyArguments = if ($BypassExecutionPolicy) { @("-ExecutionPolicy", "Bypass") } else { @() }
+        Invoke-NativeCommand -FilePath $powerShellPath -Arguments ($policyArguments + @("-NoProfile", "-Command", $command))
     }
     finally {
-        Remove-Item -LiteralPath $temporaryScript -Force -ErrorAction SilentlyContinue
+        if ($hadNonInteractive) {
+            $env:CODEX_NON_INTERACTIVE = $previousNonInteractive
+        }
+        else {
+            Remove-Item Env:CODEX_NON_INTERACTIVE -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -1296,6 +1296,7 @@ function Install-Hermes {
     Invoke-DownloadedPowerShellInstaller `
         -Url $HermesInstallUrl `
         -Name "Hermes Agent" `
+        -ReportsFailureInLastExitCode `
         -ScriptArguments @("-NonInteractive")
     Add-KnownBinDirectories
 }
@@ -1772,7 +1773,7 @@ function Ensure-Uv {
         }
         else {
             Write-Host "uv is not installed; the current standalone uv would be installed."
-            Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv"
+            Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv" -BypassExecutionPolicy
             Confirm-Uv
         }
         return
@@ -1792,7 +1793,7 @@ function Ensure-Uv {
         Write-Host "uv is not installed; installing the current standalone uv."
     }
 
-    Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv"
+    Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv" -BypassExecutionPolicy
     Prioritize-PathEntry (Get-UvInstallBinDirectory)
     Confirm-Uv
 }
@@ -1810,7 +1811,6 @@ function Install-FreeClaudeCode {
     $arguments = @(
         "tool",
         "install",
-        "--force",
         "--refresh-package",
         "free-claude-code",
         "--python",
@@ -2023,10 +2023,71 @@ function Show-InstallerNextSteps {
         Write-Host "Run Aider with: fcc-aider"
     }
     if ($script:InstallAgy) {
-        Write-Host "Connect Antigravity CLI on FCC's Integrations page first."
         Write-Host "Run Antigravity CLI with: fcc-agy"
     }
 
+}
+
+function Get-InstalledFccVersion {
+    # Look where uv usually lives without changing the PATH the installer preserves.
+    $originalPath = $env:Path
+    $originalErrorPreference = $ErrorActionPreference
+    try {
+        Add-KnownBinDirectories
+        $uv = Get-ApplicationCommand "uv"
+        if (-not $uv) { return $null }
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = $null
+        $listing = @(& $uv.Source tool list 2>$null)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        foreach ($line in $listing) {
+            if ("$line" -cmatch '\Afree-claude-code v(\S+)') { return $Matches[1] }
+        }
+        return $null
+    }
+    catch { return $null }
+    finally {
+        $ErrorActionPreference = $originalErrorPreference
+        $env:Path = $originalPath
+    }
+}
+
+function Compare-FccVersions {
+    # Returns older, current, or newer for an installed version against a release.
+    param([string] $Installed, [string] $Release)
+
+    $pattern = '\A(\d+)\.(\d+)\.(\d+)(.*)\z'
+    if ($Release -cnotmatch $pattern -or $Matches[4]) { return $null }
+    $releaseParts = @([Numerics.BigInteger]::Parse($Matches[1]), [Numerics.BigInteger]::Parse($Matches[2]), [Numerics.BigInteger]::Parse($Matches[3]))
+    if ($Installed -cnotmatch $pattern) { return $null }
+    $installedParts = @([Numerics.BigInteger]::Parse($Matches[1]), [Numerics.BigInteger]::Parse($Matches[2]), [Numerics.BigInteger]::Parse($Matches[3]))
+    $suffix = $Matches[4]
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($installedParts[$i] -gt $releaseParts[$i]) { return "newer" }
+        if ($installedParts[$i] -lt $releaseParts[$i]) { return "older" }
+    }
+    # Local and post builds follow the release; dev and pre-releases precede it.
+    if (-not $suffix) { return "current" }
+    if ($suffix -cmatch '\A(\+|\.post)') { return "newer" }
+    return "older"
+}
+
+function Test-FccUpdateNeeded {
+    $installed = Get-InstalledFccVersion
+    if (-not $installed) { return $true }
+    $comparison = Compare-FccVersions -Installed $installed -Release $FccInstallVersion
+    if ($comparison -eq "current") {
+        Write-Host "FCC $installed is already up to date."
+        return $false
+    }
+    if ($comparison -eq "newer") {
+        Write-Host "FCC $installed is newer than the published version $FccInstallVersion. No update needed."
+        return $false
+    }
+    if ($comparison -eq "older") {
+        Write-Host "FCC update available: $installed -> $FccInstallVersion."
+    }
+    return $true
 }
 
 function Invoke-SelectedReleaseInstaller {
@@ -2137,6 +2198,9 @@ if (-not $DryRun) {
     if (-not $installerRelease) {
         $installerParameters = @{} + $PSBoundParameters
         Invoke-SelectedReleaseInstaller -InstallerArguments $installerParameters
+        return
+    }
+    if ($Update -and -not (Test-FccUpdateNeeded)) {
         return
     }
     try {

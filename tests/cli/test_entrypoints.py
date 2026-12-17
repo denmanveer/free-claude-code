@@ -5,12 +5,14 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.config.settings import Settings
 
 
@@ -38,7 +40,6 @@ def test_cli_scripts_are_registered() -> None:
     )
 
     assert pyproject["project"]["scripts"] == {
-        "_fcc-update-check": "free_claude_code.updater.check:main",
         "fcc-server": "free_claude_code.cli.entrypoints:serve",
         "fcc-doctor": "free_claude_code.cli.entrypoints:doctor",
         "fcc-claude": "free_claude_code.cli.launchers.claude:launch",
@@ -108,7 +109,7 @@ def test_non_version_entrypoint_delegates_to_server_command() -> None:
     command.assert_called_once_with(console_logging=True)
 
 
-def test_explicit_open_admin_waits_for_owned_http_ready():
+def test_explicit_open_admin_waits_for_owned_http_ready() -> None:
     from free_claude_code.cli.commands import ServerSupervisor
 
     supervisor = ServerSupervisor()
@@ -190,7 +191,7 @@ def test_server_startup_repairs_invalid_managed_provider_proxy(
         commands.ServerSupervisor().run(open_admin_browser=False)
 
     assert len(handed_off_settings) == 1
-    assert handed_off_settings[0].openai_proxy is None
+    assert handed_off_settings[0].providers["openai"].proxy is None
     assert "OPENAI_PROXY" not in dotenv_values_from_file(managed)
     assert "OPENAI_PROXY" in caplog.text
     assert invalid_proxy not in caplog.text
@@ -229,7 +230,7 @@ def test_load_server_settings_reloads_once_and_warns_after_repair(
     from free_claude_code.config.paths import managed_env_path
 
     invalid_proxy = "invalid://user:leaked-secret@proxy.example:8080"
-    stale = Settings(openai_proxy=invalid_proxy)
+    stale = settings_from_env({"OPENAI_PROXY": invalid_proxy})
     repaired = Settings()
     get_settings = MagicMock(side_effect=(stale, repaired))
 
@@ -279,7 +280,7 @@ def test_load_server_settings_leaves_process_owned_invalid_proxy_explicit(
     with caplog.at_level("WARNING"):
         settings = commands.load_server_settings()
 
-    assert settings.openai_proxy == process_proxy
+    assert settings.providers["openai"].proxy == process_proxy
     assert managed.read_bytes() == baseline
     assert "Removed invalid managed provider proxy settings" not in caplog.text
 
@@ -292,39 +293,58 @@ def test_serve_supervisor_restarts_when_app_requests_restart() -> None:
     servers: list[object] = []
     restart_callbacks: list[Callable[[], None]] = []
 
-    apps: list[SimpleNamespace] = []
+    @dataclass
+    class FakeRuntime:
+        instance_id: str
+        is_closed: bool = False
+        close: AsyncMock = field(default_factory=lambda: AsyncMock(return_value=True))
+
+        def begin_shutdown(self) -> None:
+            pass
+
+        def http_started(self) -> None:
+            pass
+
+    @dataclass
+    class FakeApp:
+        runtime: FakeRuntime
+
+    @dataclass
+    class FakeConfig:
+        app: FakeApp
+
+    apps: list[FakeApp] = []
 
     def build_asgi_app(_settings: Settings, restart_callback: Callable[[], None]):
         restart_callbacks.append(restart_callback)
-        app = SimpleNamespace(
-            runtime=SimpleNamespace(
-                instance_id=f"instance-{len(apps)}",
-                is_closed=False,
-                begin_shutdown=lambda: None,
-                http_started=lambda: None,
-                close=AsyncMock(return_value=True),
-            )
-        )
+        app = FakeApp(runtime=FakeRuntime(instance_id=f"instance-{len(apps)}"))
         apps.append(app)
         return app
 
     class FakeServer:
-        def __init__(self, config, *, begin_shutdown, on_started, close_runtime):
+        def __init__(
+            self,
+            config: FakeConfig,
+            *,
+            begin_shutdown: object,
+            on_started: Callable[[], None],
+            close_runtime: object,
+        ):
             self.config = config
             self.on_started = on_started
             self.started = True
             self.should_exit = False
             servers.append(self)
 
-        def run(self, sockets=None):
+        def run(self, sockets: object = None):
             self.on_started()
             if len(servers) == 1:
                 restart_callbacks[-1]()
                 assert self.should_exit is True
                 self.config.app.runtime.is_closed = True
 
-    def fake_config(app, **kwargs):
-        return SimpleNamespace(app=app, kwargs=kwargs)
+    def fake_config(app: FakeApp, **kwargs: object):
+        return FakeConfig(app)
 
     with (
         patch.object(commands, "get_settings", get_settings),
@@ -369,19 +389,26 @@ def test_serve_supervisor_refuses_restart_after_incomplete_shutdown() -> None:
         )
 
     class FakeServer:
-        def __init__(self, config, *, begin_shutdown, on_started, close_runtime):
+        def __init__(
+            self,
+            config: SimpleNamespace,
+            *,
+            begin_shutdown: object,
+            on_started: Callable[[], None],
+            close_runtime: object,
+        ):
             self.config = config
             self.on_started = on_started
             self.started = True
             self.should_exit = False
             servers.append(self)
 
-        def run(self, sockets=None):
+        def run(self, sockets: object = None):
             self.on_started()
             restart_callbacks[-1]()
             assert self.should_exit is True
 
-    def fake_config(app, **kwargs):
+    def fake_config(app: SimpleNamespace, **kwargs: object):
         return SimpleNamespace(app=app, kwargs=kwargs)
 
     with (
@@ -427,7 +454,8 @@ def test_serve_handles_keyboard_interrupt_without_traceback() -> None:
     kill_all.assert_not_called()
 
 
-def test_claude_child_env_targets_current_proxy_config() -> None:
+@pytest.mark.parametrize("auto_mode_server", ["0", "1"])
+def test_claude_child_env_targets_current_proxy_config(auto_mode_server: str) -> None:
     from free_claude_code.harnesses.claude import build_claude_proxy_env
 
     env = build_claude_proxy_env(
@@ -440,7 +468,7 @@ def test_claude_child_env_targets_current_proxy_config() -> None:
             "ANTHROPIC_AUTH_TOKEN": "old-token",
             "ANTHROPIC_API_KEY": "official-key",
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0",
-            "CLAUDE_CODE_AUTO_MODE_SERVER": "1",
+            "CLAUDE_CODE_AUTO_MODE_SERVER": auto_mode_server,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "0",
             "DISABLE_FEEDBACK_COMMAND": "0",
@@ -453,9 +481,9 @@ def test_claude_child_env_targets_current_proxy_config() -> None:
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9090"
     assert env["ANTHROPIC_AUTH_TOKEN"] == "proxy-token"
     assert env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"
-    assert env["CLAUDE_CODE_AUTO_MODE_SERVER"] == "0"
+    assert env["CLAUDE_CODE_AUTO_MODE_SERVER"] == auto_mode_server
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "190000"
-    assert env["DISABLE_AUTOUPDATER"] == "1"
+    assert env["DISABLE_AUTOUPDATER"] == "0"
     assert env["DISABLE_FEEDBACK_COMMAND"] == "1"
     assert env["DISABLE_ERROR_REPORTING"] == "1"
     assert env["DISABLE_TELEMETRY"] == "0"

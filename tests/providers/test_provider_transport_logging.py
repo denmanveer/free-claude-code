@@ -9,6 +9,7 @@ import pytest
 
 from free_claude_code.core.failures import ExecutionFailure
 from free_claude_code.providers.nvidia_nim import NvidiaNimProvider
+from tests.provider_calls import provider_call
 from tests.providers.request_factory import make_messages_request
 from tests.providers.support import (
     immediate_admission,
@@ -28,19 +29,27 @@ def _provider(*, verbose: bool = False) -> NvidiaNimProvider:
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_default_logs_exclude_exception_text(caplog) -> None:
+async def test_stream_failure_default_logs_exclude_exception_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = _provider()
     with (
         patch.object(
             provider._chat,
-            "_create_stream",
+            "_open_stream",
             new_callable=AsyncMock,
             side_effect=RuntimeError("SECRET_OPENAI_COMPAT"),
         ),
         caplog.at_level(logging.ERROR),
         pytest.raises(ExecutionFailure),
     ):
-        [event async for event in provider.stream_messages(make_messages_request())]
+        [
+            frame
+            async for event in provider.stream_messages(
+                make_messages_request(), provider_call("test-model")
+            )
+            for frame in event.frames
+        ]
 
     messages = " | ".join(record.getMessage() for record in caplog.records)
     assert "SECRET_OPENAI_COMPAT" not in messages
@@ -48,7 +57,9 @@ async def test_stream_failure_default_logs_exclude_exception_text(caplog) -> Non
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_default_logs_cause_types_only(caplog) -> None:
+async def test_stream_failure_default_logs_cause_types_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = _provider()
     error = openai.APIConnectionError(
         request=httpx2.Request("POST", "http://localhost:1/v1/chat/completions")
@@ -57,14 +68,20 @@ async def test_stream_failure_default_logs_cause_types_only(caplog) -> None:
     with (
         patch.object(
             provider._chat,
-            "_create_stream",
+            "_open_stream",
             new_callable=AsyncMock,
             side_effect=error,
         ),
         caplog.at_level(logging.ERROR),
         pytest.raises(ExecutionFailure),
     ):
-        [event async for event in provider.stream_messages(make_messages_request())]
+        [
+            frame
+            async for event in provider.stream_messages(
+                make_messages_request(), provider_call("test-model")
+            )
+            for frame in event.frames
+        ]
 
     messages = " | ".join(record.getMessage() for record in caplog.records)
     assert "SECRET_CAUSE_DETAIL" not in messages
@@ -73,12 +90,14 @@ async def test_stream_failure_default_logs_cause_types_only(caplog) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_verbose_traceback_redacts_credentials(caplog) -> None:
+async def test_stream_failure_verbose_traceback_redacts_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = _provider(verbose=True)
     with (
         patch.object(
             provider._chat,
-            "_create_stream",
+            "_open_stream",
             new_callable=AsyncMock,
             side_effect=RuntimeError(
                 "api_key=SECRET_OPENAI_COMPAT useful traceback detail"
@@ -87,7 +106,13 @@ async def test_stream_failure_verbose_traceback_redacts_credentials(caplog) -> N
         caplog.at_level(logging.ERROR),
         pytest.raises(ExecutionFailure),
     ):
-        [event async for event in provider.stream_messages(make_messages_request())]
+        [
+            frame
+            async for event in provider.stream_messages(
+                make_messages_request(), provider_call("test-model")
+            )
+            for frame in event.frames
+        ]
 
     messages = " | ".join(record.getMessage() for record in caplog.records)
     assert "api_key=<redacted>" in messages
